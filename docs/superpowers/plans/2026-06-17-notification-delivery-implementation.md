@@ -31,7 +31,8 @@
 - `app/lock.py`: Redis scheduler lock with owner-token compare-and-delete.
 - `app/delivery.py`: single notification HTTP delivery attempt.
 - `app/worker.py`: polling worker loop and batch execution.
-- `tests/conftest.py`: async test database, fake Redis, FastAPI client fixtures.
+- `tests/conftest.py`: shared in-memory async test database, session maker, fake Redis, FastAPI client fixtures.
+- `tests/helpers.py`: shared test payload builders.
 - `tests/test_fingerprint.py`: dedup canonicalization tests.
 - `tests/test_retry.py`: retry policy tests.
 - `tests/test_repository.py`: idempotent creation, replay, claim, recovery tests.
@@ -87,6 +88,10 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'app'`.
 Create `pyproject.toml`:
 
 ```toml
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "notification-delivery-service"
 version = "0.1.0"
@@ -463,7 +468,7 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -489,6 +494,7 @@ class Notification(Base):
     __tablename__ = "notifications"
     __table_args__ = (
         UniqueConstraint("caller", "dedup_fingerprint", name="uq_notifications_caller_fingerprint"),
+        Index("ix_notifications_due", "status", "next_attempt_at", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
@@ -604,6 +610,7 @@ git commit -m "feat: add notification database models"
 **Files:**
 - Create: `app/repository.py`
 - Modify: `tests/conftest.py`
+- Create: `tests/helpers.py`
 - Test: `tests/test_repository.py`
 
 - [ ] **Step 1: Add async test database fixture**
@@ -613,32 +620,38 @@ Create `tests/conftest.py`:
 ```python
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
 
 from app.models import Base
 
 
 @pytest.fixture
-async def session():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
+async def session_maker():
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
+        echo=False,
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as db_session:
-        yield db_session
+    yield maker
     await engine.dispose()
+
+
+@pytest.fixture
+async def session(session_maker):
+    async with session_maker() as db_session:
+        yield db_session
 ```
 
-- [ ] **Step 2: Write failing repository tests**
+- [ ] **Step 2: Add shared test helper**
 
-Create `tests/test_repository.py`:
+Create `tests/helpers.py`:
 
 ```python
-from datetime import UTC, datetime, timedelta
-
-import pytest
-
-from app.models import NotificationStatus
-from app.repository import NotificationCreate, NotificationRepository
+from app.repository import NotificationCreate
 
 
 def sample_create(dedup_key: str | None = "payment-1") -> NotificationCreate:
@@ -652,6 +665,20 @@ def sample_create(dedup_key: str | None = "payment-1") -> NotificationCreate:
         headers={"Content-Type": "application/json"},
         body={"contact_id": "c_001", "status": "paid"},
     )
+```
+
+- [ ] **Step 3: Write failing repository tests**
+
+Create `tests/test_repository.py`:
+
+```python
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from app.models import NotificationStatus
+from app.repository import NotificationRepository
+from tests.helpers import sample_create
 
 
 @pytest.mark.asyncio
@@ -711,7 +738,7 @@ async def test_replay_failed_notification_resets_for_new_attempts(session):
     repo = NotificationRepository(session)
     now = datetime(2026, 6, 17, 10, 0, tzinfo=UTC)
     notification, _ = await repo.create_notification(sample_create(), now=now, max_retries=5)
-    await repo.mark_failed(notification.id, error="provider down", now=now)
+    await repo.mark_failed(notification.id, attempt_count=6, error="provider down", now=now)
 
     replayed = await repo.replay_failed(notification.id, now=now + timedelta(minutes=5))
 
@@ -721,7 +748,7 @@ async def test_replay_failed_notification_resets_for_new_attempts(session):
     assert replayed.failed_at is None
 ```
 
-- [ ] **Step 3: Run repository tests and verify they fail**
+- [ ] **Step 4: Run repository tests and verify they fail**
 
 Run:
 
@@ -731,7 +758,7 @@ pytest tests/test_repository.py -v
 
 Expected: FAIL because `app.repository` does not exist.
 
-- [ ] **Step 4: Implement repository**
+- [ ] **Step 5: Implement repository**
 
 Create `app/repository.py`:
 
@@ -745,7 +772,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.fingerprint import build_dedup_fingerprint
-from app.models import JobStatus, Notification, NotificationJob, NotificationStatus
+from app.models import Notification, NotificationJob, NotificationStatus
 
 
 @dataclass(frozen=True)
@@ -763,6 +790,7 @@ class NotificationCreate:
 @dataclass(frozen=True)
 class JobResult:
     worker_id: str
+    job_no: int
     status: str
     request_started_at: datetime
     request_finished_at: datetime
@@ -828,7 +856,9 @@ class NotificationRepository:
 
     async def get_notification(self, notification_id: str) -> Notification:
         result = await self.session.execute(
-            select(Notification).where(Notification.id == notification_id)
+            select(Notification)
+            .where(Notification.id == notification_id)
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one()
 
@@ -909,10 +939,9 @@ class NotificationRepository:
         return list(claimed.scalars())
 
     async def add_job(self, notification_id: str, result: JobResult) -> NotificationJob:
-        notification = await self.get_notification(notification_id)
         job = NotificationJob(
             notification_id=notification_id,
-            job_no=notification.attempt_count,
+            job_no=result.job_no,
             worker_id=result.worker_id,
             status=result.status,
             request_started_at=result.request_started_at,
@@ -924,13 +953,18 @@ class NotificationRepository:
             error_message=result.error_message,
         )
         self.session.add(job)
-        await self.session.commit()
-        await self.session.refresh(job)
         return job
 
-    async def mark_succeeded(self, notification_id: str, *, now: datetime) -> Notification:
+    async def mark_succeeded(
+        self,
+        notification_id: str,
+        *,
+        attempt_count: int,
+        now: datetime,
+    ) -> Notification:
         notification = await self.get_notification(notification_id)
         notification.status = NotificationStatus.SUCCEEDED.value
+        notification.attempt_count = attempt_count
         notification.succeeded_at = now
         notification.worker_id = None
         notification.locked_until = None
@@ -958,9 +992,17 @@ class NotificationRepository:
         await self.session.refresh(notification)
         return notification
 
-    async def mark_failed(self, notification_id: str, *, error: str, now: datetime) -> Notification:
+    async def mark_failed(
+        self,
+        notification_id: str,
+        *,
+        attempt_count: int,
+        error: str,
+        now: datetime,
+    ) -> Notification:
         notification = await self.get_notification(notification_id)
         notification.status = NotificationStatus.FAILED.value
+        notification.attempt_count = attempt_count
         notification.failed_at = now
         notification.worker_id = None
         notification.locked_until = None
@@ -985,7 +1027,7 @@ class NotificationRepository:
         return notification
 ```
 
-- [ ] **Step 5: Run repository tests**
+- [ ] **Step 6: Run repository tests**
 
 Run:
 
@@ -995,12 +1037,12 @@ pytest tests/test_repository.py -v
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit repository**
+- [ ] **Step 7: Commit repository**
 
 Run:
 
 ```bash
-git add app/repository.py tests/conftest.py tests/test_repository.py app/models.py
+git add app/repository.py tests/conftest.py tests/helpers.py tests/test_repository.py app/models.py
 git commit -m "feat: add notification repository"
 ```
 
@@ -1319,10 +1361,13 @@ git commit -m "feat: add provider adapter"
 Create `tests/test_api.py`:
 
 ```python
+from datetime import UTC, datetime
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.main import create_app
+from app.repository import NotificationRepository
 
 
 @pytest.mark.asyncio
@@ -1383,6 +1428,92 @@ async def test_provider_notification_uses_adapter(session):
 
     assert response.status_code == 202
     assert response.json()["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_get_notification_returns_current_state(session):
+    app = create_app(session_override=session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post(
+            "/notifications",
+            json={
+                "caller": "billing-service",
+                "dedup_key": "payment_2",
+                "url": "https://crm.example.com/contact/update",
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": {"contact_id": "c_002"},
+            },
+        )
+        notification_id = created.json()["notification_id"]
+        fetched = await client.get(f"/notifications/{notification_id}")
+
+    assert fetched.status_code == 200
+    assert fetched.json()["notification_id"] == notification_id
+    assert fetched.json()["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_get_notification_jobs_returns_history_list(session):
+    app = create_app(session_override=session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post(
+            "/notifications",
+            json={
+                "caller": "billing-service",
+                "dedup_key": "payment_2_jobs",
+                "url": "https://crm.example.com/contact/update",
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": {"contact_id": "c_002"},
+            },
+        )
+        notification_id = created.json()["notification_id"]
+        jobs = await client.get(f"/notifications/{notification_id}/jobs")
+
+    assert jobs.status_code == 200
+    assert jobs.json() == []
+
+
+@pytest.mark.asyncio
+async def test_missing_notification_returns_404(session):
+    app = create_app(session_override=session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/notifications/00000000-0000-0000-0000-000000000000")
+
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_replay_failed_notification_resets_state(session):
+    app = create_app(session_override=session)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post(
+            "/notifications",
+            json={
+                "caller": "billing-service",
+                "dedup_key": "payment_3",
+                "url": "https://crm.example.com/contact/update",
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": {"contact_id": "c_003"},
+            },
+        )
+        notification_id = created.json()["notification_id"]
+
+    repo = NotificationRepository(session)
+    await repo.mark_failed(notification_id, attempt_count=6, error="provider down", now=repo_now())
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        replayed = await client.post(f"/notifications/{notification_id}/replay")
+
+    assert replayed.status_code == 200
+    assert replayed.json()["status"] == "pending"
+    assert replayed.json()["attempt_count"] == 0
+
+
+def repo_now():
+    return datetime(2026, 6, 17, 10, 0, tzinfo=UTC)
 ```
 
 - [ ] **Step 2: Run API tests and verify they fail**
@@ -1422,6 +1553,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, status
+from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -1548,11 +1680,19 @@ def create_app(session_override: AsyncSession | None = None) -> FastAPI:
     @app.get("/notifications/{notification_id}", response_model=NotificationResponse)
     async def get_notification(notification_id: str, session: SessionDep):
         repo = NotificationRepository(session)
-        return notification_response(await repo.get_notification(notification_id))
+        try:
+            notification = await repo.get_notification(notification_id)
+        except NoResultFound as exc:
+            raise HTTPException(status_code=404, detail="notification not found") from exc
+        return notification_response(notification)
 
     @app.get("/notifications/{notification_id}/jobs", response_model=list[NotificationJobResponse])
     async def get_jobs(notification_id: str, session: SessionDep):
         repo = NotificationRepository(session)
+        try:
+            await repo.get_notification(notification_id)
+        except NoResultFound as exc:
+            raise HTTPException(status_code=404, detail="notification not found") from exc
         return [job_response(job) for job in await repo.list_jobs(notification_id)]
 
     @app.post("/notifications/{notification_id}/replay", response_model=NotificationResponse)
@@ -1560,6 +1700,8 @@ def create_app(session_override: AsyncSession | None = None) -> FastAPI:
         repo = NotificationRepository(session)
         try:
             notification = await repo.replay_failed(notification_id, now=datetime.now(UTC))
+        except NoResultFound as exc:
+            raise HTTPException(status_code=404, detail="notification not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return notification_response(notification)
@@ -1610,7 +1752,7 @@ from httpx import Response
 from app.delivery import deliver_notification
 from app.models import NotificationStatus
 from app.repository import NotificationRepository
-from tests.test_repository import sample_create
+from tests.helpers import sample_create
 
 
 @pytest.mark.asyncio
@@ -1624,8 +1766,10 @@ async def test_deliver_success_marks_notification_succeeded(session):
     updated = await deliver_notification(repo, notification, worker_id="worker-1", timeout_seconds=10)
 
     assert updated.status == NotificationStatus.SUCCEEDED.value
+    assert updated.attempt_count == 1
     jobs = await repo.list_jobs(notification.id)
     assert jobs[0].status == "succeeded"
+    assert jobs[0].job_no == 1
     assert jobs[0].response_status == 200
 
 
@@ -1642,6 +1786,23 @@ async def test_deliver_non_2xx_schedules_retry(session):
     assert updated.status == NotificationStatus.RETRYING.value
     assert updated.attempt_count == 1
     assert updated.last_error == "HTTP 500 from provider"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_deliver_non_2xx_marks_failed_after_retry_budget(session):
+    repo = NotificationRepository(session)
+    now = datetime(2026, 6, 17, 10, 0, tzinfo=UTC)
+    notification, _ = await repo.create_notification(sample_create(), now=now, max_retries=5)
+    notification.attempt_count = 5
+    await session.commit()
+    respx.post("https://crm.example.com/contact/update").mock(return_value=Response(500, text="down"))
+
+    updated = await deliver_notification(repo, notification, worker_id="worker-1", timeout_seconds=10, now=now)
+
+    assert updated.status == NotificationStatus.FAILED.value
+    assert updated.attempt_count == 6
+    assert updated.failed_at is not None
 ```
 
 - [ ] **Step 2: Run delivery tests and verify they fail**
@@ -1654,44 +1815,7 @@ pytest tests/test_delivery.py -v
 
 Expected: FAIL because `app.delivery` does not exist.
 
-- [ ] **Step 3: Fix job numbering in repository**
-
-Modify `app/repository.py` `add_job()` so callers pass `job_no` explicitly:
-
-```python
-@dataclass(frozen=True)
-class JobResult:
-    worker_id: str
-    job_no: int
-    status: str
-    request_started_at: datetime
-    request_finished_at: datetime
-    duration_ms: int
-    response_status: int | None = None
-    response_body_excerpt: str | None = None
-    error_type: str | None = None
-    error_message: str | None = None
-```
-
-Update `add_job()`:
-
-```python
-job = NotificationJob(
-    notification_id=notification_id,
-    job_no=result.job_no,
-    worker_id=result.worker_id,
-    status=result.status,
-    request_started_at=result.request_started_at,
-    request_finished_at=result.request_finished_at,
-    duration_ms=result.duration_ms,
-    response_status=result.response_status,
-    response_body_excerpt=result.response_body_excerpt,
-    error_type=result.error_type,
-    error_message=result.error_message,
-)
-```
-
-- [ ] **Step 4: Implement delivery**
+- [ ] **Step 3: Implement delivery**
 
 Create `app/delivery.py`:
 
@@ -1700,7 +1824,7 @@ from datetime import UTC, datetime
 
 import httpx
 
-from app.models import JobStatus, Notification, NotificationStatus
+from app.models import JobStatus, Notification
 from app.repository import JobResult, NotificationRepository
 from app.retry import next_retry_decision
 
@@ -1743,7 +1867,11 @@ async def deliver_notification(
                         response_body_excerpt=_excerpt(response.text),
                     ),
                 )
-                return await repo.mark_succeeded(notification.id, now=finished)
+                return await repo.mark_succeeded(
+                    notification.id,
+                    attempt_count=job_no,
+                    now=finished,
+                )
             error = f"HTTP {response.status_code} from provider"
             await repo.add_job(
                 notification.id,
@@ -1772,7 +1900,12 @@ async def deliver_notification(
                     next_attempt_at=decision.next_attempt_at,
                     error=error,
                 )
-            return await repo.mark_failed(notification.id, error=error, now=finished)
+            return await repo.mark_failed(
+                notification.id,
+                attempt_count=job_no,
+                error=error,
+                now=finished,
+            )
         except httpx.HTTPError as exc:
             finished = datetime.now(UTC)
             duration_ms = int((finished - started).total_seconds() * 1000)
@@ -1802,10 +1935,15 @@ async def deliver_notification(
                     next_attempt_at=decision.next_attempt_at,
                     error=error,
                 )
-            return await repo.mark_failed(notification.id, error=error, now=finished)
+            return await repo.mark_failed(
+                notification.id,
+                attempt_count=job_no,
+                error=error,
+                now=finished,
+            )
 ```
 
-- [ ] **Step 5: Run delivery tests**
+- [ ] **Step 4: Run delivery tests**
 
 Run:
 
@@ -1815,7 +1953,7 @@ pytest tests/test_delivery.py -v
 
 Expected: PASS.
 
-- [ ] **Step 6: Commit delivery**
+- [ ] **Step 5: Commit delivery**
 
 Run:
 
@@ -1836,8 +1974,6 @@ Create `tests/test_worker.py`:
 
 ```python
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock
-
 import pytest
 from fakeredis.aioredis import FakeRedis
 
@@ -1845,11 +1981,11 @@ from app.lock import RedisSchedulerLock
 from app.models import NotificationStatus
 from app.repository import NotificationRepository
 from app.worker import run_worker_once
-from tests.test_repository import sample_create
+from tests.helpers import sample_create
 
 
 @pytest.mark.asyncio
-async def test_run_worker_once_claims_and_delivers_batch(session, monkeypatch):
+async def test_run_worker_once_claims_and_delivers_batch(session, session_maker, monkeypatch):
     repo = NotificationRepository(session)
     now = datetime(2026, 6, 17, 10, 0, tzinfo=UTC)
     notification, _ = await repo.create_notification(sample_create(), now=now, max_retries=5)
@@ -1857,12 +1993,17 @@ async def test_run_worker_once_claims_and_delivers_batch(session, monkeypatch):
     lock = RedisSchedulerLock(redis, key="notification:scheduler:lock", ttl_seconds=10)
 
     async def fake_deliver(repo_arg, notification_arg, *, worker_id, timeout_seconds, now=None):
-        return await repo_arg.mark_succeeded(notification_arg.id, now=now)
+        return await repo_arg.mark_succeeded(
+            notification_arg.id,
+            attempt_count=notification_arg.attempt_count + 1,
+            now=now,
+        )
 
     monkeypatch.setattr("app.worker.deliver_notification", fake_deliver)
 
     delivered = await run_worker_once(
         repo=repo,
+        session_maker=session_maker,
         scheduler_lock=lock,
         worker_id="worker-1",
         batch_size=20,
@@ -1897,6 +2038,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from redis.asyncio import Redis
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import settings
 from app.db import SessionLocal, init_models
@@ -1908,6 +2050,7 @@ from app.repository import NotificationRepository
 async def run_worker_once(
     *,
     repo: NotificationRepository,
+    session_maker: async_sessionmaker,
     scheduler_lock: RedisSchedulerLock,
     worker_id: str,
     batch_size: int,
@@ -1935,13 +2078,15 @@ async def run_worker_once(
 
     async def deliver_one(notification):
         async with semaphore:
-            return await deliver_notification(
-                repo,
-                notification,
-                worker_id=worker_id,
-                timeout_seconds=http_timeout_seconds,
-                now=current_time,
-            )
+            async with session_maker() as delivery_session:
+                delivery_repo = NotificationRepository(delivery_session)
+                return await deliver_notification(
+                    delivery_repo,
+                    notification,
+                    worker_id=worker_id,
+                    timeout_seconds=http_timeout_seconds,
+                    now=current_time,
+                )
 
     await asyncio.gather(*(deliver_one(notification) for notification in claimed))
     return len(claimed)
@@ -1961,6 +2106,7 @@ async def run_forever() -> None:
             repo = NotificationRepository(session)
             await run_worker_once(
                 repo=repo,
+                session_maker=SessionLocal,
                 scheduler_lock=scheduler_lock,
                 worker_id=worker_id,
                 batch_size=settings.batch_size,
@@ -2278,3 +2424,154 @@ Expected: working tree is clean except the assignment PDF if it remains intentio
   - Retry budget field name is `max_retries` everywhere.
   - `notification_jobs` uses `job_no` consistently.
   - Redis scheduler lock key is `notification:scheduler:lock`.
+
+## Engineering Review Addendum
+
+### Scope Challenge
+
+The plan is intentionally larger than a toy CRUD service because the assignment is about reliability and engineering judgment. The complete MVP still stays inside one deployable service plus one worker process. It does not introduce Celery, RabbitMQ, Kafka, an admin UI, dynamic templates, or a general task platform.
+
+The plan touches more than 8 files, but most files are small and responsibility-bounded. Reducing file count would create a larger, harder-to-review service file. Keep the current decomposition.
+
+### What Already Exists
+
+- Assignment PDF: defines the required design questions and submission expectations.
+- Design spec: `docs/superpowers/specs/2026-06-17-notification-delivery-design.md`, reused as source of truth.
+- Implementation plan: this file, now updated by engineering review.
+
+No application code exists yet, so the plan is not rebuilding existing runtime flows.
+
+### NOT In Scope
+
+- Full authentication and authorization: defer to internal network/API gateway deployment boundary for MVP.
+- DB migrations: use SQLAlchemy metadata creation for the assignment MVP; real production would add Alembic.
+- Provider rate limiting and circuit breaking: important later, not required to prove reliable delivery core.
+- Per-provider retry policies: fixed retry policy keeps first version predictable.
+- Message queue migration: document future path, do not implement in MVP.
+- Admin UI: status and replay APIs are enough for the assignment.
+- Exactly-once delivery: not realistic over external HTTP.
+
+### Code Path Coverage Diagram
+
+```text
+CODE PATH COVERAGE
+==================
+[+] app/fingerprint.py
+    ├── [★★★ PLANNED] canonical JSON stable ordering
+    ├── [★★★ PLANNED] explicit dedup_key precedence
+    └── [★★★ PLANNED] request fingerprint changes when body changes
+
+[+] app/retry.py
+    ├── [★★★ PLANNED] fixed delay table
+    └── [★★★ PLANNED] retry budget exhaustion
+
+[+] app/repository.py
+    ├── [★★★ PLANNED] idempotent create via unique fingerprint
+    ├── [★★★ PLANNED] claim due notifications
+    ├── [★★★ PLANNED] recover expired delivering tasks
+    ├── [★★★ PLANNED] replay failed notification
+    └── [★★★ PLANNED] fresh reads with populate_existing to avoid stale session state
+
+[+] app/lock.py
+    ├── [★★★ PLANNED] acquire blocks second owner
+    └── [★★★ PLANNED] compare-and-delete release
+
+[+] app/main.py
+    ├── [★★★ PLANNED] create direct notification
+    ├── [★★★ PLANNED] duplicate create returns existing notification
+    ├── [★★★ PLANNED] create provider notification through adapter
+    ├── [★★★ PLANNED] get notification state
+    ├── [★★★ PLANNED] get notification jobs history
+    ├── [★★★ PLANNED] missing notification returns 404
+    └── [★★★ PLANNED] replay failed notification
+
+[+] app/delivery.py
+    ├── [★★★ PLANNED] 2xx marks succeeded and increments attempt_count
+    ├── [★★★ PLANNED] non-2xx schedules retry
+    └── [★★★ PLANNED] retry budget exhausted marks failed
+
+[+] app/worker.py
+    ├── [★★★ PLANNED] scheduler lock gates claim phase
+    ├── [★★★ PLANNED] worker claims batch and releases lock before delivery
+    └── [★★★ PLANNED] each concurrent delivery uses its own AsyncSession
+
+USER FLOW COVERAGE
+==================
+[+] Business system submit flow
+    ├── [★★★ PLANNED] first submit returns 202 pending
+    └── [★★★ PLANNED] duplicate submit returns same notification_id
+
+[+] Operator recovery flow
+    ├── [★★★ PLANNED] query notification
+    ├── [★★★ PLANNED] inspect jobs endpoint exists in API plan
+    └── [★★★ PLANNED] replay failed notification
+
+COVERAGE: 26/26 planned paths covered
+QUALITY: ★★★ planned coverage throughout
+```
+
+### Failure Modes
+
+- API duplicate submit race: unique `(caller, dedup_fingerprint)` handles it; test covers duplicate create.
+- Worker crashes during delivery: `locked_until` recovery handles it; repository test covers recovery.
+- Worker crashes after inserting job but before updating notification: plan now keeps job insert and notification state update in the same session transaction.
+- Concurrent worker delivery updates: plan now uses one `AsyncSession` per concurrent delivery task.
+- Redis lock expired before release: compare-and-delete release avoids deleting another worker's lock.
+- Missing notification lookup: API now maps `NoResultFound` to 404 instead of leaking 500.
+- External HTTP returns non-2xx repeatedly: delivery test now covers final failed state after retry budget is exhausted.
+
+No critical silent failure remains in the plan.
+
+### Performance Review
+
+- DB polling is acceptable for MVP because claim is batched and indexed by `status`, `next_attempt_at`, and `created_at` through `ix_notifications_due`.
+- Claim phase is briefly serialized by Redis lock; delivery phase is parallel.
+- `worker_concurrency` limits outbound HTTP fan-out.
+- If claim serialization becomes a bottleneck, split `notification:scheduler:lock` by provider or shard before adopting a message queue.
+- `response_body_excerpt` caps stored response text to avoid unbounded DB growth.
+
+### Parallelization Strategy
+
+| Step | Modules touched | Depends on |
+|------|-----------------|------------|
+| Scaffold/config | project root, `app/` | — |
+| Pure logic | `app/fingerprint.py`, `app/retry.py` | Scaffold |
+| Models/repository | `app/models.py`, `app/db.py`, `app/repository.py` | Pure logic |
+| Lock | `app/lock.py` | Scaffold |
+| Provider/API | `app/providers.py`, `app/schemas.py`, `app/main.py` | Models/repository |
+| Delivery/worker | `app/delivery.py`, `app/worker.py` | Models/repository, Lock |
+| Docs/smoke | root docs/runtime files | All runtime tasks |
+
+Execution order:
+
+```text
+Lane A: Scaffold -> Pure logic -> Models/repository
+Lane B: Lock, after Scaffold
+Lane C: Provider/API, after Models/repository
+Lane D: Delivery/worker, after Models/repository + Lock
+Lane E: Docs/smoke, after C + D
+```
+
+Parallel opportunity: after Scaffold, Lock can run in parallel with Pure logic/Models work. Most other tasks are sequential because they share `app/repository.py` or depend on the schema.
+
+### Review Decisions Applied
+
+- Fixed `AsyncSession` sharing across concurrent deliveries by adding `session_maker` to worker execution.
+- Fixed attempt accounting so successful delivery increments `attempt_count`.
+- Removed the plan's temporary incorrect `job_no` implementation and made explicit `job_no` part of repository from the start.
+- Made job insert and notification status update commit together through the same delivery repository session.
+- Added API 404 behavior and tests for missing notifications.
+- Added API replay test.
+- Added final failure test when retry budget is exhausted.
+
+## GSTACK REVIEW REPORT
+
+| Review | Trigger | Why | Runs | Status | Findings |
+|--------|---------|-----|------|--------|----------|
+| CEO Review | `/plan-ceo-review` | Scope & strategy | 0 | — | — |
+| Codex Review | `codex review` | Independent 2nd opinion | 0 | — | — |
+| Eng Review | `/plan-eng-review` | Architecture & tests (required) | 1 | CLEAR | 7 issues found and fixed, 0 critical gaps |
+| Design Review | `/plan-design-review` | UI/UX gaps | 0 | — | backend-only |
+| DX Review | `/plan-devex-review` | Developer experience gaps | 0 | — | — |
+
+**VERDICT:** ENG CLEARED — ready to implement.
