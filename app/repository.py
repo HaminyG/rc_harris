@@ -10,6 +10,19 @@ from app.fingerprint import build_dedup_fingerprint
 from app.models import Notification, NotificationJob, NotificationStatus
 
 
+def to_create(data: Any) -> "NotificationCreate":
+    return NotificationCreate(
+        caller=data.caller,
+        provider=getattr(data, "provider", None),
+        event_type=getattr(data, "event_type", None),
+        dedup_key=data.dedup_key,
+        url=str(data.url),
+        method=data.method.upper(),
+        headers=data.headers,
+        body=data.body,
+    )
+
+
 @dataclass(frozen=True)
 class NotificationCreate:
     caller: str
